@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -u
+
+occupied="${SHIM_SS_OCCUPIED:-}"
+if [[ -n "$occupied" ]]; then
+  read -r -a ports <<<"$occupied"
+  for port in "${ports[@]}"; do
+    printf 'LISTEN 0 4096 0.0.0.0:%s 0.0.0.0:*\n' "$port"
+  done
+fi
+exit 0

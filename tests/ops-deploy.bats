@@ -32,6 +32,59 @@ bootstrap() {
   [ "$status" -eq 0 ]
 }
 
+init_setup() {
+  mkdir -p "$TEST_ROOT/os" "$TEST_ROOT/scripts/server"
+  cat >"$TEST_ROOT/os/os-release" <<'EOF'
+ID=ubuntu
+VERSION_ID="24.04"
+EOF
+  printf 'MemTotal:        4096000 kB\n' >"$TEST_ROOT/os/meminfo"
+  printf '203.0.113.10 traefik.lab.example.test\n203.0.113.10 monitor.lab.example.test\n203.0.113.10 grafana.lab.example.test\n' >"$SHIM_STATE/dns"
+  : >"$TEST_ROOT/init-calls.log"
+  export OPS_DEPLOY_INIT_OS_RELEASE="$TEST_ROOT/os/os-release"
+  export OPS_DEPLOY_INIT_MEMINFO="$TEST_ROOT/os/meminfo"
+  export OPS_DEPLOY_INIT_DEPLOY_ROOT="$TEST_ROOT/deploy-root"
+  export OPS_DEPLOY_INIT_PORT80_PROBE_URL="https://probe.example.test/port80"
+  export OPS_DEPLOY_INIT_SWARM_CIDR="10.20.0.0/24"
+  export SHIM_CURL_PROBE_OK=1
+  export SHIM_DOCKER_INIT_MODE=1
+  export SHIM_PUBLIC_IP="203.0.113.10"
+  export SHIM_LOCAL_IP="203.0.113.10"
+  export SHIM_DF_AVAIL_KB=52428800
+  export INIT_CALL_LOG="$TEST_ROOT/init-calls.log"
+  INIT_COMMON=(--domain lab.example.test --acme-email ops@lab.example.test --grafana-admin-user grafana-admin --traefik-admin-user traefik-admin)
+
+  local name
+  for name in harden-system harden-ssh firewall install-docker init-swarm; do
+    cat >"$TEST_ROOT/scripts/server/$name.sh" <<EOF
+#!/usr/bin/env bash
+printf '$name args=%s SSH_PORT=%s SWARM_CIDR=%s\n' "\$*" "\${SSH_PORT:-}" "\${SWARM_CIDR:-}" >>"\$INIT_CALL_LOG"
+[[ "\${INIT_FAIL_STEP:-}" == "$name" ]] && exit 1
+exit 0
+EOF
+    chmod +x "$TEST_ROOT/scripts/server/$name.sh"
+  done
+  cat >"$TEST_ROOT/scripts/server/install-runner.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'install-runner args=%s RUNNER_URL=%s TOKEN_SET=%s\n' "$*" "${RUNNER_URL:-}" "$([[ -n "${RUNNER_TOKEN:-}" ]] && printf yes || printf no)" >>"$INIT_CALL_LOG"
+[[ "${INIT_FAIL_STEP:-}" == "install-runner" ]] && exit 1
+exit 0
+EOF
+  cat >"$TEST_ROOT/scripts/install.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'install-package INSTALL_DIR=%s STATE_DIR=%s\n' "${INSTALL_DIR:-}" "${STATE_DIR:-}" >>"$INIT_CALL_LOG"
+[[ "${INIT_FAIL_STEP:-}" == "install-package" ]] && exit 1
+exit 0
+EOF
+  cat >"$TEST_ROOT/scripts/bootstrap-platform.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'bootstrap-platform DEPLOY_ROOT=%s args=%s\n' "${DEPLOY_ROOT:-}" "$*" >>"$INIT_CALL_LOG"
+[[ "${INIT_FAIL_STEP:-}" == "bootstrap-platform" ]] && exit 1
+exit 0
+EOF
+  chmod +x "$TEST_ROOT/scripts/server/install-runner.sh" "$TEST_ROOT/scripts/install.sh" "$TEST_ROOT/scripts/bootstrap-platform.sh"
+}
+
 @test "bootstrap creates the blue slot, records success and writes the route" {
   run "$OPS" bootstrap test-app 1.0.0
   [ "$status" -eq 0 ]
@@ -693,4 +746,450 @@ bootstrap() {
   [ -f "$SHIM_STATE/services/app-test-app-blue" ]
   [ "$(cat "$TEST_ROOT/dynamic/test-app.yml")" = "$route_before" ]
   [ "$(cat "$SHIM_STATE/releases.jsonl")" = "$ledger_before" ]
+}
+
+@test "init is listed in help and init --help documents flags" {
+  run "$OPS" help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ops-deploy init"* ]]
+
+  run "$OPS" init --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--domain"* ]]
+  [[ "$output" == *"--acme-email"* ]]
+  [[ "$output" == *"--grafana-admin-user"* ]]
+  [[ "$output" == *"--traefik-admin-user"* ]]
+  [[ "$output" == *"--swarm-addr"* ]]
+  [[ "$output" == *"--ssh-port"* ]]
+  [[ "$output" == *"--runner-url"* ]]
+  [[ "$output" == *"--non-interactive"* ]]
+  [[ "$output" == *"--yes"* ]]
+}
+
+@test "init rejects unknown arguments" {
+  run "$OPS" init --bogus
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"argumento inválido para init"* ]]
+}
+
+@test "init refuses non-root without calling installation scripts" {
+  init_setup
+  run env SHIM_NON_ROOT=1 "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"root"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+  [ ! -f "$TEST_ROOT/deploy-root/.env" ]
+}
+
+@test "init refuses unsupported OS before mutating" {
+  init_setup
+  printf 'ID=debian\nVERSION_ID="12"\n' >"$OPS_DEPLOY_INIT_OS_RELEASE"
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Ubuntu 24.04"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+}
+
+@test "init refuses insufficient memory and low disk before mutating" {
+  init_setup
+  printf 'MemTotal:        512000 kB\n' >"$OPS_DEPLOY_INIT_MEMINFO"
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"memória insuficiente"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+
+  printf 'MemTotal:        4096000 kB\n' >"$OPS_DEPLOY_INIT_MEMINFO"
+  run env SHIM_DF_AVAIL_KB=1024 "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"disco livre insuficiente"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+}
+
+@test "init refuses occupied ports 80 and 443 before mutating" {
+  init_setup
+  for port in 80 443; do
+    : >"$INIT_CALL_LOG"
+    run env SHIM_SS_OCCUPIED="$port" "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"porta $port"* ]]
+    [ ! -s "$INIT_CALL_LOG" ]
+  done
+}
+
+@test "init validates domain, email, admin users and SSH port" {
+  init_setup
+  run "$OPS" init --non-interactive --yes --domain bad_domain --acme-email ops@lab.example.test \
+    --grafana-admin-user grafana-admin --traefik-admin-user traefik-admin
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"domínio inválido"* ]]
+
+  run "$OPS" init --non-interactive --yes --domain lab.example.test --acme-email not-an-email \
+    --grafana-admin-user grafana-admin --traefik-admin-user traefik-admin
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"e-mail ACME inválido"* ]]
+
+  run "$OPS" init --non-interactive --yes --domain lab.example.test --acme-email ops@lab.example.test \
+    --grafana-admin-user 'bad user' --traefik-admin-user traefik-admin
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"grafana-admin-user inválido"* ]]
+
+  run "$OPS" init --non-interactive --yes --domain lab.example.test --acme-email ops@lab.example.test \
+    --grafana-admin-user grafana-admin --traefik-admin-user traefik-admin --ssh-port 70000
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ssh-port inválido"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+}
+
+@test "init non-interactive requires mandatory values" {
+  init_setup
+  run "$OPS" init --non-interactive --yes --acme-email ops@lab.example.test \
+    --grafana-admin-user grafana-admin --traefik-admin-user traefik-admin
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--domain"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+}
+
+@test "init collects inputs interactively and confirms before mutating" {
+  init_setup
+  run bash -c 'printf "%s\n" "lab.example.test" "ops@lab.example.test" "grafana-admin" "traefik-admin" "22" "s" "s" "n" | "$1" init' _ "$OPS"
+  [ "$status" -eq 0 ]
+  [ "$(awk '{print $1}' "$INIT_CALL_LOG" | paste -sd, -)" = "harden-system,harden-ssh,firewall,install-docker,init-swarm,install-package,bootstrap-platform" ]
+  grep -q '^done:harden-ssh$' "$OPS_DEPLOY_STATE_DIR/init.state"
+  grep -q '^skipped:install-runner$' "$OPS_DEPLOY_STATE_DIR/init.state"
+}
+
+@test "init aborts without mutating when confirmation is denied" {
+  init_setup
+  run bash -c 'printf "%s\n" "lab.example.test" "ops@lab.example.test" "grafana-admin" "traefik-admin" "22" "n" | "$1" init' _ "$OPS"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cancelada"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+  [ ! -f "$OPS_DEPLOY_STATE_DIR/init.state" ]
+
+  run "$OPS" init --non-interactive "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cancelada"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+}
+
+@test "init persists state without secrets and resumes without repeating steps" {
+  init_setup
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  state="$OPS_DEPLOY_STATE_DIR/init.state"
+  grep -q '^domain=lab.example.test$' "$state"
+  grep -q '^acme_email=ops@lab.example.test$' "$state"
+  grep -q '^grafana_admin_user=grafana-admin$' "$state"
+  grep -q '^traefik_admin_user=traefik-admin$' "$state"
+  grep -q '^done:harden-system$' "$state"
+  grep -q '^done:bootstrap-platform$' "$state"
+  grep -q '^skipped:install-runner$' "$state"
+  ! grep -q 'shimpw' "$state"
+  calls_before="$(cat "$INIT_CALL_LOG")"
+
+  run "$OPS" init --non-interactive --yes
+  [ "$status" -eq 0 ]
+  [ "$(cat "$INIT_CALL_LOG")" = "$calls_before" ]
+  [[ "$output" == *"já concluída"* ]]
+  [[ "$output" == *"previamente"* || "$output" == *"pulada"* ]]
+  [[ "$output" != *"shimpw"* ]]
+}
+
+@test "init refuses a concurrent execution while the init lock is held" {
+  init_setup
+  mkdir -p "$OPS_DEPLOY_STATE_DIR"
+  (
+    exec 9>"$OPS_DEPLOY_STATE_DIR/init.lock"
+    flock -n 9 || exit 1
+    touch "$TEST_ROOT/lock-held"
+    sleep 3
+  ) &
+  holder=$!
+  for _ in $(seq 1 50); do
+    [ -f "$TEST_ROOT/lock-held" ] && break
+    sleep 0.1
+  done
+  [ -f "$TEST_ROOT/lock-held" ]
+
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"em andamento"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+}
+
+@test "init orchestrates steps in order with firewall parameters and swarm address" {
+  init_setup
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}" --ssh-port 2222 --swarm-addr 10.99.0.44
+  [ "$status" -eq 0 ]
+  [ "$(awk '{print $1}' "$INIT_CALL_LOG" | paste -sd, -)" = "harden-system,harden-ssh,firewall,install-docker,init-swarm,install-package,bootstrap-platform" ]
+  grep -q '^firewall args= SSH_PORT=2222 SWARM_CIDR=10.20.0.0/24$' "$INIT_CALL_LOG"
+  grep -q '^init-swarm args=10.99.0.44 ' "$INIT_CALL_LOG"
+  grep -q "install-package INSTALL_DIR=$TEST_ROOT/deploy-root STATE_DIR=$TEST_ROOT/state" "$INIT_CALL_LOG"
+  grep -q "bootstrap-platform DEPLOY_ROOT=$TEST_ROOT/deploy-root args=$" "$INIT_CALL_LOG"
+  grep -q '^skipped:install-runner$' "$OPS_DEPLOY_STATE_DIR/init.state"
+}
+
+@test "init derives the swarm advertise address from the default route" {
+  init_setup
+  export SHIM_PUBLIC_IP="10.20.30.40"
+  export SHIM_LOCAL_IP="10.20.30.40"
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  grep -q '^init-swarm args=10.20.30.40 ' "$INIT_CALL_LOG"
+}
+
+@test "init rejects an invalid swarm address override" {
+  init_setup
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}" --swarm-addr 999.1.1.1
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"swarm-addr inválido"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+}
+
+@test "init stops on step failure and resumes from the failed step" {
+  init_setup
+  run env INIT_FAIL_STEP=firewall "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  state="$OPS_DEPLOY_STATE_DIR/init.state"
+  grep -q '^done:harden-system$' "$state"
+  grep -q '^done:harden-ssh$' "$state"
+  ! grep -q '^done:firewall$' "$state"
+  [ "$(awk '{print $1}' "$INIT_CALL_LOG" | paste -sd, -)" = "harden-system,harden-ssh,firewall" ]
+  [ ! -f "$TEST_ROOT/deploy-root/.env" ]
+
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [ "$(awk '{print $1}' "$INIT_CALL_LOG" | paste -sd, -)" = "harden-system,harden-ssh,firewall,firewall,install-docker,init-swarm,install-package,bootstrap-platform" ]
+  grep -q '^done:firewall$' "$state"
+}
+
+@test "init warns about lockout, skips harden-ssh on refusal and recommends reboot" {
+  init_setup
+  run bash -c 'printf "%s\n" "lab.example.test" "ops@lab.example.test" "grafana-admin" "traefik-admin" "22" "s" "n" "n" | "$1" init' _ "$OPS"
+  [ "$status" -eq 0 ]
+  ! grep -q '^harden-ssh ' "$INIT_CALL_LOG"
+  state="$OPS_DEPLOY_STATE_DIR/init.state"
+  grep -q '^done:harden-system$' "$state"
+  grep -q '^skipped:harden-ssh$' "$state"
+  grep -q '^reboot_recommended=1$' "$state"
+  [[ "$output" == *"lockout"* ]]
+  [[ "$output" == *"reiniciar"* ]]
+
+  calls_before="$(cat "$INIT_CALL_LOG")"
+  run "$OPS" init --non-interactive --yes
+  [ "$status" -eq 0 ]
+  [ "$(cat "$INIT_CALL_LOG")" = "$calls_before" ]
+  [[ "$output" == *"harden-ssh marcada como pulada"* ]]
+}
+
+@test "init requires confirmation when DNS diverges and accepts --yes" {
+  init_setup
+  sed -i 's/^203\.0\.113\.10 monitor/198.51.100.20 monitor/' "$SHIM_STATE/dns"
+  run "$OPS" init --non-interactive "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"monitor.lab.example.test"* ]]
+  [[ "$output" == *"esperado 203.0.113.10"* ]]
+  [[ "$output" == *"198.51.100.20"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"DNS divergente para monitor.lab.example.test"* ]]
+}
+
+@test "init alerts on CGNAT before proceeding" {
+  init_setup
+  sed -i 's/203\.0\.113\.10/100.64.5.20/g' "$SHIM_STATE/dns"
+  export SHIM_PUBLIC_IP="100.64.5.20"
+  export SHIM_LOCAL_IP="100.64.5.20"
+  run "$OPS" init --non-interactive "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"CGNAT"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CGNAT detectado"* ]]
+}
+
+@test "init alerts on Cloudflare proxy before proceeding" {
+  init_setup
+  printf '104.16.1.10 traefik.lab.example.test\n104.16.1.10 monitor.lab.example.test\n104.16.1.10 grafana.lab.example.test\n' >"$SHIM_STATE/dns"
+  export SHIM_CURL_CLOUDFLARE=1
+  run "$OPS" init --non-interactive "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Cloudflare"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Proxy Cloudflare detectado"* ]]
+}
+
+@test "init requires confirmation when the public IP service is unavailable" {
+  init_setup
+  run env SHIM_CURL_IP_FAIL=1 "$OPS" init --non-interactive "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"IP público"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+
+  run env SHIM_CURL_IP_FAIL=1 "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"IP público indisponível"* ]]
+  [[ "$output" == *"IP público: indisponível"* ]]
+}
+
+@test "init requires confirmation when the port 80 probe is rejected" {
+  init_setup
+  run env SHIM_CURL_PROBE_OK=0 "$OPS" init --non-interactive "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"porta 80 reprovada"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+
+  run env SHIM_CURL_PROBE_OK=0 "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Sonda externa da porta 80: reprovada"* ]]
+}
+
+@test "init requires confirmation when the port 80 probe is not configured" {
+  init_setup
+  run env OPS_DEPLOY_INIT_PORT80_PROBE_URL="" "$OPS" init --non-interactive "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"não configurada"* ]]
+  [ ! -s "$INIT_CALL_LOG" ]
+
+  run env OPS_DEPLOY_INIT_PORT80_PROBE_URL="" "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Sonda externa da porta 80: não configurada"* ]]
+}
+
+@test "init creates Docker Secrets via stdin and displays credentials only once" {
+  init_setup
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [ -f "$SHIM_STATE/secrets/traefik_dashboard_users" ]
+  [ -f "$SHIM_STATE/secrets/grafana_admin_password" ]
+  traefik_secret="$(cat "$SHIM_STATE/secrets/traefik_dashboard_users")"
+  grafana_secret="$(cat "$SHIM_STATE/secrets/grafana_admin_password")"
+  [ "$grafana_secret" = "shimpw2" ]
+  [[ "$traefik_secret" == 'traefik-admin:$apr1$shim$'* ]]
+  [[ "$traefik_secret" != *"shimpw1"* ]]
+  [[ "$output" == *"GUARDE AGORA"* ]]
+  [ "$(printf '%s' "$output" | grep -o 'shimpw1' | wc -l)" -eq 1 ]
+  [ "$(printf '%s' "$output" | grep -o 'shimpw2' | wc -l)" -eq 1 ]
+  ! grep -q 'shimpw' "$TEST_ROOT/deploy-root/.env"
+  ! grep -q 'shimpw' "$OPS_DEPLOY_STATE_DIR/init.state"
+  ! grep -q 'shimpw' "$SHIM_LOG"
+  ! grep -q 'shimpw' "$INIT_CALL_LOG"
+  grep -q '^done:create-secrets$' "$OPS_DEPLOY_STATE_DIR/init.state"
+}
+
+@test "init preserves existing Docker Secrets without regenerating credentials" {
+  init_setup
+  mkdir -p "$SHIM_STATE/secrets"
+  printf 'existing-grafana-pw' >"$SHIM_STATE/secrets/grafana_admin_password"
+  printf 'traefik-admin:$apr1$existing$deadbeef' >"$SHIM_STATE/secrets/traefik_dashboard_users"
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SHIM_STATE/secrets/grafana_admin_password")" = "existing-grafana-pw" ]
+  [ "$(cat "$SHIM_STATE/secrets/traefik_dashboard_users")" = 'traefik-admin:$apr1$existing$deadbeef' ]
+  [[ "$output" == *"mantendo o existente"* ]]
+  [[ "$output" != *"GUARDE AGORA"* ]]
+  ! grep -q 'secret create' "$SHIM_LOG"
+}
+
+@test "init does not persist generated secrets when secret creation fails" {
+  init_setup
+  run env SHIM_DOCKER_FAIL_SECRET_CREATE=1 "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 1 ]
+  ! grep -q 'shimpw' "$TEST_ROOT/deploy-root/.env"
+  ! grep -q 'shimpw' "$OPS_DEPLOY_STATE_DIR/init.state"
+  ! grep -q 'shimpw' "$SHIM_LOG"
+  ! grep -q '^done:create-secrets$' "$OPS_DEPLOY_STATE_DIR/init.state"
+}
+
+@test "init writes a 600 .env with only non-sensitive keys and preserves extras" {
+  init_setup
+  mkdir -p "$TEST_ROOT/deploy-root"
+  printf 'EXTRA_SETTING=keep-me\nGRAFANA_ADMIN_PASSWORD=oldsecret\nTRAEFIK_ADMIN_PASSWORD=oldsecret\n' >"$TEST_ROOT/deploy-root/.env"
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  env_file="$TEST_ROOT/deploy-root/.env"
+  [ "$(stat -c '%a' "$env_file")" = "600" ]
+  grep -q '^DOMAIN=lab.example.test$' "$env_file"
+  grep -q '^ACME_EMAIL=ops@lab.example.test$' "$env_file"
+  grep -q "^DEPLOY_ROOT=$TEST_ROOT/deploy-root$" "$env_file"
+  grep -q '^GRAFANA_ADMIN_USER=grafana-admin$' "$env_file"
+  grep -q '^TRAEFIK_ADMIN_USER=traefik-admin$' "$env_file"
+  grep -q '^EXTRA_SETTING=keep-me$' "$env_file"
+  ! grep -q 'PASSWORD' "$env_file"
+  ! grep -q 'shimpw' "$env_file"
+  ! grep -q 'oldsecret' "$env_file"
+}
+
+@test "bootstrap-platform succeeds with a password-free .env when secrets already exist" {
+  init_setup
+  boot_root="$TEST_ROOT/bootstrap-root"
+  mkdir -p "$boot_root/deploy/traefik/dynamic" "$SHIM_STATE/secrets"
+  printf 'DOMAIN=lab.example.test\nACME_EMAIL=ops@lab.example.test\nDEPLOY_ROOT=%s\nGRAFANA_ADMIN_USER=grafana-admin\nTRAEFIK_ADMIN_USER=traefik-admin\n' "$boot_root" >"$boot_root/.env"
+  chmod 600 "$boot_root/.env"
+  cp "$BATS_TEST_DIRNAME/../deploy/traefik/dynamic/platform.yml.tpl" "$boot_root/deploy/traefik/dynamic/platform.yml.tpl"
+  touch "$boot_root/deploy/docker-compose.yml"
+  printf 'existing' >"$SHIM_STATE/secrets/traefik_dashboard_users"
+  printf 'existing' >"$SHIM_STATE/secrets/grafana_admin_password"
+
+  run env SHIM_DOCKER_INIT_MODE=1 DEPLOY_ROOT="$boot_root" "$BATS_TEST_DIRNAME/../scripts/bootstrap-platform.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"stack platform implantada"* ]]
+  [ -f "$boot_root/dynamic/platform.yml" ]
+  grep -q 'lab.example.test' "$boot_root/dynamic/platform.yml"
+  ! grep -q 'PASSWORD' "$boot_root/.env"
+}
+
+@test "init installs the optional runner without persisting or echoing the token" {
+  init_setup
+  token="super-secret-runner-token-123"
+  run env OPS_DEPLOY_INIT_RUNNER_TOKEN="$token" "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}" --runner-url "https://github.com/acme"
+  [ "$status" -eq 0 ]
+  grep -q '^install-runner args= RUNNER_URL=https://github.com/acme TOKEN_SET=yes$' "$INIT_CALL_LOG"
+  [[ "$output" != *"$token"* ]]
+  ! grep -q "$token" "$TEST_ROOT/deploy-root/.env"
+  ! grep -q "$token" "$OPS_DEPLOY_STATE_DIR/init.state"
+  ! grep -q "$token" "$SHIM_LOG"
+  ! grep -q "$token" "$INIT_CALL_LOG"
+  grep -q '^done:install-runner$' "$OPS_DEPLOY_STATE_DIR/init.state"
+}
+
+@test "init skips the runner when data is absent and shows how to install it later" {
+  init_setup
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  ! grep -q '^install-runner ' "$INIT_CALL_LOG"
+  grep -q '^skipped:install-runner$' "$OPS_DEPLOY_STATE_DIR/init.state"
+  [[ "$output" == *"RUNNER_URL=https://github.com/<org> RUNNER_TOKEN=<token>"* ]]
+  [[ "$output" == *"install-runner.sh"* ]]
+}
+
+@test "init handover lists URLs, admin users, checks and bootstrap command without repeating passwords" {
+  init_setup
+  run "$OPS" init --non-interactive --yes "${INIT_COMMON[@]}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"https://traefik.lab.example.test"* ]]
+  [[ "$output" == *"https://monitor.lab.example.test"* ]]
+  [[ "$output" == *"https://grafana.lab.example.test"* ]]
+  [[ "$output" == *"Grafana: grafana-admin"* ]]
+  [[ "$output" == *"Traefik: traefik-admin"* ]]
+  [[ "$output" == *"docker stack services platform"* ]]
+  [[ "$output" == *"curl -sI https://traefik.lab.example.test"* ]]
+  [[ "$output" == *"sudo -u deployer ops-deploy bootstrap demo-app 1.0.0 --digest sha256:<hash>"* ]]
+  [[ "$output" == *"Sonda externa da porta 80: aprovada"* ]]
+  [ "$(printf '%s' "$output" | grep -o 'shimpw2' | wc -l)" -eq 1 ]
+
+  run "$OPS" init --non-interactive --yes
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"shimpw"* ]]
+  [[ "$output" == *"RESUMO FINAL"* ]]
+  [[ "$output" == *"https://grafana.lab.example.test"* ]]
 }

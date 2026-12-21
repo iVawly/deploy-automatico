@@ -102,6 +102,10 @@ Versionamento SemVer para o CLI e para a plataforma.
 
 ### Added
 
+- `ops-deploy init`: instalação guiada, idempotente e retomável do host
+  Ubuntu 24.04, com preflight, validação de rede/DNS/CGNAT/Cloudflare e sonda
+  da porta 80, geração de Docker Secrets via stdin, `.env` sem credenciais,
+  lock/estado retomável e runner self-hosted opcional.
 - `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `LICENSE`,
   `CHANGELOG.md`, templates de issue/PR e configuração de pre-commit.
 - `ops-deploy status` lista as últimas `APP_KEEP_VERSIONS` versões estáveis

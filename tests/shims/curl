@@ -12,15 +12,40 @@ if [[ -n "${SHIM_CURL_FORCE_TIMEOUT:-}" ]]; then
   exit 28
 fi
 
+headers_mode=0
 url=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -H) shift 2 ;;
-    --max-time | -o | -w) shift 2 ;;
-    -sS) shift ;;
+    -H | --max-time | -m | --connect-timeout | -o | -w) shift 2 ;;
+    -sS | -fsS | -fsSL | -s | -f | -S | --silent | --fail | --show-error) shift ;;
+    -sSI | -I | --head) headers_mode=1; shift ;;
     *) url="$1"; shift ;;
   esac
 done
+
+if [[ "$headers_mode" == "1" ]]; then
+  if [[ "${SHIM_CURL_CLOUDFLARE:-0}" == "1" ]]; then
+    printf 'HTTP/1.1 200 OK\r\nserver: cloudflare\r\ncontent-type: text/html\r\n\r\n'
+  else
+    printf 'HTTP/1.1 404 Not Found\r\nserver: nginx\r\n\r\n'
+  fi
+  exit 0
+fi
+
+case "$url" in
+  https://api.ipify.org* | http://api.ipify.org* | https://ifconfig.me/ip* | http://ifconfig.me/ip*)
+    if [[ "${SHIM_CURL_IP_FAIL:-0}" == "1" ]]; then exit 7; fi
+    printf '%s' "${SHIM_PUBLIC_IP:-203.0.113.10}"
+    exit 0
+    ;;
+  *port80*)
+    if [[ "${SHIM_CURL_PROBE_OK:-1}" == "1" ]]; then
+      printf 'ok'
+      exit 0
+    fi
+    exit 22
+    ;;
+esac
 
 health_version="$(cat "$SHIM_STATE/health-version" 2>/dev/null || printf 'test')"
 body="{\"status\":\"healthy\",\"version\":\"$health_version\"}"

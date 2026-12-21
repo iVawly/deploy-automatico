@@ -21,6 +21,54 @@ ops-deploy verify <app> [--slot blue|green] [--quiet]
 ops-deploy status <app> [--json]
 ops-deploy doctor <app> [--json]
 ops-deploy reconcile <app> --accept-route|--accept-ledger
+ops-deploy init [flags]
+```
+
+### init
+
+Instalação guiada e idempotente de um host Ubuntu 24.04 limpo, executada como
+root (`sudo ./scripts/ops-deploy init`). Verifica pré-requisitos (root, Ubuntu
+24.04, memória/disco mínimos, comandos obrigatórios e portas 80/443 livres)
+antes de qualquer mutação, valida rede/DNS/CGNAT/Cloudflare e sonda externa da
+porta 80, e orquestra as etapas na ordem: `harden-system`, `harden-ssh`,
+`firewall`, `install-docker`, `init-swarm`, `install-package`, `write-env`,
+`create-secrets`, `bootstrap-platform`, `install-runner`.
+
+Flags: `--domain`, `--acme-email`, `--grafana-admin-user`,
+`--traefik-admin-user`, `--swarm-addr`, `--ssh-port`, `--runner-url`,
+`--non-interactive`, `--yes` e `--help`. Em `--non-interactive`, os valores
+obrigatórios precisam vir de flags ou variáveis `OPS_DEPLOY_INIT_*`; `--yes`
+confirma automaticamente o resumo e eventuais avisos de rede. O resumo de rede,
+o aviso de lockout do `harden-ssh` e o reboot recomendado após o hardening são
+exibidos antes da mutação.
+
+Estado e retomada: `$OPS_DEPLOY_STATE_DIR/init.state` (default
+`/var/lib/ops-deploy/init.state`) guarda metadados não sensíveis e as etapas
+`done:`/`skipped:`; falha interrompe e a próxima execução retoma na primeira
+etapa pendente. O lock `$OPS_DEPLOY_STATE_DIR/init.lock` (via `flock`, com
+fallback `mkdir`) recusa execuções concorrentes do `init`.
+
+Segredos: `traefik_dashboard_users` (usuário + hash `openssl passwd -apr1`) e
+`grafana_admin_password` são gerados com `openssl rand -base64 24` e criados via
+stdin em `docker secret create`, sem argumento de linha de comando. Segredos
+existentes são preservados. As credenciais geradas são exibidas uma única vez
+imediatamente após a criação; `.env` (modo 600) recebe apenas `DOMAIN`,
+`ACME_EMAIL`, `DEPLOY_ROOT`, `GRAFANA_ADMIN_USER` e `TRAEFIK_ADMIN_USER`,
+preservando chaves extras não gerenciadas e removendo senhas legadas.
+
+O runner é opcional: o token é lido sem eco e passado apenas por ambiente
+(`RUNNER_URL`/`RUNNER_TOKEN`) a `scripts/server/install-runner.sh`, sendo
+limpo após o uso. Em recusa ou ausência de dados a etapa é pulada e o resumo
+mostra o comando para instalar depois. O caminho manual com `scripts/install.sh`
+e `scripts/bootstrap-platform.sh` continua suportado como alternativa.
+
+```bash
+sudo ./scripts/ops-deploy init --help
+sudo ./scripts/ops-deploy init
+sudo ./scripts/ops-deploy init --non-interactive --yes \
+  --domain example.com --acme-email ops@example.com \
+  --grafana-admin-user admin --traefik-admin-user admin
+OPS_DEPLOY_INIT_PORT80_PROBE_URL=https://probe.example.com/port80 sudo -E ./scripts/ops-deploy init
 ```
 
 `deploy` e `bootstrap` exigem digest; `OPS_DEPLOY_IMAGE_DIGEST` pode substituir
@@ -251,6 +299,22 @@ consciente e documente o motivo no PR.
 | `OPS_DEPLOY_IMAGE_DIGEST` | vazio | Digest usado por `deploy`/`bootstrap` |
 | `OPS_DEPLOY_ALLOW_MUTABLE_TAG` | `0` | `1` libera tag sem digest em deploy/bootstrap/recover/rollback (legado/demo) |
 | `OPS_DEPLOY_ALLOW_UNVERIFIED` | `0` | `1` aceita deploy/rollback sem sonda pública que confirme versão (com aviso explícito) |
+| `OPS_DEPLOY_INIT_DOMAIN` | vazio | Domínio base para `init` não interativo |
+| `OPS_DEPLOY_INIT_ACME_EMAIL` | vazio | E-mail ACME para `init` não interativo |
+| `OPS_DEPLOY_INIT_GRAFANA_ADMIN_USER` | vazio | Usuário admin do Grafana para `init` |
+| `OPS_DEPLOY_INIT_TRAEFIK_ADMIN_USER` | vazio | Usuário admin do Traefik para `init` |
+| `OPS_DEPLOY_INIT_SWARM_ADDR` | rota padrão | Override do endereço de anúncio do Swarm |
+| `OPS_DEPLOY_INIT_SWARM_CIDR` | vazio | `SWARM_CIDR` repassado ao firewall (single-node fica vazio) |
+| `OPS_DEPLOY_INIT_SSH_PORT` | `SSH_PORT` ou `22` | Porta SSH mantida no firewall |
+| `OPS_DEPLOY_INIT_DEPLOY_ROOT` | `/opt/deploy-platform` | Diretório de instalação e do `.env` |
+| `OPS_DEPLOY_INIT_RUNNER_URL` | vazio | URL opcional do runner |
+| `OPS_DEPLOY_INIT_RUNNER_TOKEN` | vazio | Token do runner (também aceita `RUNNER_TOKEN`; nunca persistido) |
+| `OPS_DEPLOY_INIT_PORT80_PROBE_URL` | vazio | URL de sonda externa da porta 80 (obrigatória para confirmar acesso externo) |
+| `OPS_DEPLOY_INIT_HTTP_TIMEOUT` | `5` | Timeout (segundos) das consultas HTTP do `init` |
+| `OPS_DEPLOY_INIT_MIN_MEM_KB` | `1800000` | Memória mínima do preflight em kB |
+| `OPS_DEPLOY_INIT_MIN_DISK_KB` | `10485760` | Disco livre mínimo em `/` no preflight, em kB |
+| `OPS_DEPLOY_INIT_OS_RELEASE` | `/etc/os-release` | Override para preflight em testes |
+| `OPS_DEPLOY_INIT_MEMINFO` | `/proc/meminfo` | Override para preflight em testes |
 
 ## Histórico
 
@@ -275,4 +339,4 @@ make lint
 make test
 ```
 
-Os testes usam dublês de `docker` e `curl` em `tests/shims/`, exercitando promoção, pré-condições, reprovação por saúde, restauração de rota, rollback, versão/digest imutável e preservação de volume.
+Os testes usam dublês de `docker`, `curl`, `id`, `getent`, `ip`, `ss`, `df` e `openssl` em `tests/shims/`, exercitando promoção, pré-condições, reprovação por saúde, restauração de rota, rollback, versão/digest imutável, preservação de volume e o fluxo guiado (`init`: preflight, estado/lock, retomada, validação de rede, segredos, `.env`, runner e handover).

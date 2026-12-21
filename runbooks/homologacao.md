@@ -116,7 +116,42 @@ homologado:
 git checkout <TAG_OU_COMMIT>
 ```
 
-## 3. Base do host
+### 2.4 Caminho guiado (recomendado)
+
+Com o clone pronto, o CLI conduz as seções 3 a 8 (`harden-ssh` e o runner são
+confirmados durante o fluxo):
+
+```bash
+cd /opt/deploy-platform-src
+sudo ./scripts/ops-deploy init --help
+sudo ./scripts/ops-deploy init
+```
+
+O `init` verifica root, Ubuntu 24.04, memória/disco, comandos obrigatórios e
+portas 80/443 livres; pergunta domínio, e-mail ACME e usuários administrativos;
+valida IP público, DNS de `traefik`/`monitor`/`grafana`, CGNAT, Cloudflare e a
+sonda externa da porta 80; executa hardening, firewall, Docker, Swarm,
+instalação do pacote, `.env` (modo 600, sem segredos), Docker Secrets
+(`traefik_dashboard_users` e `grafana_admin_password`) e
+`scripts/bootstrap-platform.sh`; e oferece o runner self-hosted. As credenciais
+geradas aparecem uma única vez logo após a criação dos segredos — guarde-as no
+cofre. A recusa do hardening de SSH pula a etapa sem lockout; o reboot continua
+recomendado e não é feito automaticamente.
+
+Flags: `--domain`, `--acme-email`, `--grafana-admin-user`,
+`--traefik-admin-user`, `--swarm-addr`, `--ssh-port`, `--runner-url`,
+`--non-interactive` e `--yes`. Para automação, passe os valores por flags ou
+variáveis `OPS_DEPLOY_INIT_*` e use `--yes`. A sonda externa da porta 80 é
+configurada por `OPS_DEPLOY_INIT_PORT80_PROBE_URL`; sem ela (ou com falha) o
+fluxo exige confirmação explícita. O estado retomável fica em
+`/var/lib/ops-deploy/init.state` (sem segredos); em caso de falha, corrija e
+execute o mesmo comando novamente para retomar.
+
+Depois do handover, siga para a seção 9 (publicar a imagem) e a seção 10
+(bootstrap da aplicação). As seções 3 a 8 descrevem o caminho manual
+(alternativa e diagnóstico).
+
+## 3. Base do host — caminho manual (alternativa e diagnóstico)
 
 ```bash
 cd /opt/deploy-platform-src

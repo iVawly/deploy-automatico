@@ -121,6 +121,7 @@ Usage:
   ops-deploy doctor <app> [--json]      Read-only: desired vs ledger vs runtime vs observed
   ops-deploy reconcile <app> --accept-route | --accept-ledger
                                         Explicitly reconcile desired route with the ledger (audited)
+  ops-deploy init [flags]               Guided, idempotent and resumable host installation
   ops-deploy help                       Show this help
   ops-deploy version                    Show CLI version
 
@@ -152,6 +153,47 @@ are refused unless OPS_DEPLOY_ALLOW_UNVERIFIED=1. APP_HEALTH_EXPECT_VERSION=1
 adds an internal /health version check but does not replace the public probe.
 
 Exit codes: 0 success, 1 failure/divergence, 2 usage or unverified state.
+EOF
+}
+
+init_usage() {
+  cat <<'EOF'
+ops-deploy init - guided host installation for Ubuntu 24.04
+
+Usage:
+  sudo ./scripts/ops-deploy init [flags]
+
+Flags:
+  --domain <fqdn>                 Base domain (e.g. example.com)
+  --acme-email <email>            ACME account e-mail
+  --grafana-admin-user <user>     Grafana admin username
+  --traefik-admin-user <user>     Traefik dashboard admin username
+  --swarm-addr <ipv4>             Swarm advertise address (default: default route source IP)
+  --ssh-port <port>               SSH port to keep open in the firewall (default: 22)
+  --runner-url <url>              GitHub URL for the optional self-hosted runner
+  --non-interactive               Do not prompt; required values must come from flags/env
+  --yes                           Auto-confirm summary and network warnings
+  --help                          Show this help
+
+Environment:
+  OPS_DEPLOY_INIT_DOMAIN, OPS_DEPLOY_INIT_ACME_EMAIL,
+  OPS_DEPLOY_INIT_GRAFANA_ADMIN_USER, OPS_DEPLOY_INIT_TRAEFIK_ADMIN_USER,
+  OPS_DEPLOY_INIT_SWARM_ADDR, OPS_DEPLOY_INIT_SSH_PORT, OPS_DEPLOY_INIT_SWARM_CIDR,
+  OPS_DEPLOY_INIT_DEPLOY_ROOT, OPS_DEPLOY_INIT_RUNNER_URL,
+  OPS_DEPLOY_INIT_RUNNER_TOKEN (or RUNNER_TOKEN),
+  OPS_DEPLOY_INIT_PORT80_PROBE_URL (external HTTP port 80 probe URL)
+  OPS_DEPLOY_INIT_HTTP_TIMEOUT, OPS_DEPLOY_INIT_MIN_MEM_KB,
+  OPS_DEPLOY_INIT_MIN_DISK_KB (network/preflight thresholds)
+  OPS_DEPLOY_INIT_OS_RELEASE, OPS_DEPLOY_INIT_MEMINFO (override preflight files)
+
+State:
+  $OPS_DEPLOY_STATE_DIR/init.state  resumes completed/skipped steps (no secrets)
+  $OPS_DEPLOY_STATE_DIR/init.lock   prevents concurrent init runs
+
+Secrets:
+  grafana_admin_password and traefik_dashboard_users are created directly as
+  Docker Secrets via stdin and displayed once immediately after creation.
+  .env contains only non-sensitive configuration (mode 600).
 EOF
 }
 
@@ -1415,6 +1457,803 @@ cmd_reconcile() {
   fi
 }
 
+INIT_STATE_FILE="$STATE_DIR/init.state"
+INIT_LOCK_FILE="$STATE_DIR/init.lock"
+INIT_OS_RELEASE="${OPS_DEPLOY_INIT_OS_RELEASE:-/etc/os-release}"
+INIT_MEMINFO="${OPS_DEPLOY_INIT_MEMINFO:-/proc/meminfo}"
+INIT_MIN_MEM_KB="${OPS_DEPLOY_INIT_MIN_MEM_KB:-1800000}"
+INIT_MIN_DISK_KB="${OPS_DEPLOY_INIT_MIN_DISK_KB:-10485760}"
+INIT_HTTP_TIMEOUT="${OPS_DEPLOY_INIT_HTTP_TIMEOUT:-5}"
+INIT_STEPS=(harden-system harden-ssh firewall install-docker init-swarm install-package write-env create-secrets bootstrap-platform install-runner)
+INIT_NON_INTERACTIVE=0
+INIT_YES=0
+INIT_DOMAIN=""
+INIT_ACME_EMAIL=""
+INIT_GRAFANA_USER=""
+INIT_TRAEFIK_USER=""
+INIT_SWARM_ADDR=""
+INIT_SWARM_CIDR=""
+INIT_SSH_PORT=""
+INIT_SSH_PORT_PROVIDED=0
+INIT_DEPLOY_ROOT=""
+INIT_DEPLOY_ROOT_PROVIDED=0
+INIT_RUNNER_URL=""
+INIT_RUNNER_TOKEN=""
+INIT_PORT80_PROBE_URL=""
+INIT_PUBLIC_IP=""
+INIT_PROBE_RESULT=""
+INIT_REBOOT_RECOMMENDED=0
+INIT_LOCK_FD=""
+INIT_LOCK_DIR=""
+INIT_NETWORK_ALERTS=()
+INIT_DONE_STEPS=()
+INIT_SKIPPED_STEPS=()
+STATE_DOMAIN=""
+STATE_ACME_EMAIL=""
+STATE_GRAFANA_USER=""
+STATE_TRAEFIK_USER=""
+STATE_DEPLOY_ROOT=""
+STATE_SSH_PORT=""
+STATE_SWARM_ADDR=""
+STATE_REBOOT_RECOMMENDED=0
+
+init_usage_error() { err "$*"; exit 2; }
+
+init_state_has_done() {
+  local step
+  for step in "${INIT_DONE_STEPS[@]}"; do
+    [[ "$step" == "$1" ]] && return 0
+  done
+  return 1
+}
+
+init_state_has_skipped() {
+  local step
+  for step in "${INIT_SKIPPED_STEPS[@]}"; do
+    [[ "$step" == "$1" ]] && return 0
+  done
+  return 1
+}
+
+init_state_rewrite() {
+  local tmp step
+  mkdir -p "$STATE_DIR" || return 1
+  tmp="$(mktemp "$STATE_DIR/.init.state.XXXXXX")" || return 1
+  chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  {
+    if [[ -n "$INIT_DOMAIN" ]]; then printf 'domain=%s\n' "$INIT_DOMAIN"; fi
+    if [[ -n "$INIT_ACME_EMAIL" ]]; then printf 'acme_email=%s\n' "$INIT_ACME_EMAIL"; fi
+    if [[ -n "$INIT_GRAFANA_USER" ]]; then printf 'grafana_admin_user=%s\n' "$INIT_GRAFANA_USER"; fi
+    if [[ -n "$INIT_TRAEFIK_USER" ]]; then printf 'traefik_admin_user=%s\n' "$INIT_TRAEFIK_USER"; fi
+    if [[ -n "$INIT_DEPLOY_ROOT" ]]; then printf 'deploy_root=%s\n' "$INIT_DEPLOY_ROOT"; fi
+    if [[ -n "$INIT_SSH_PORT" ]]; then printf 'ssh_port=%s\n' "$INIT_SSH_PORT"; fi
+    if [[ -n "$INIT_SWARM_ADDR" ]]; then printf 'swarm_addr=%s\n' "$INIT_SWARM_ADDR"; fi
+    if [[ "$INIT_REBOOT_RECOMMENDED" == "1" ]]; then printf 'reboot_recommended=1\n'; fi
+    for step in "${INIT_DONE_STEPS[@]}"; do printf 'done:%s\n' "$step"; done
+    for step in "${INIT_SKIPPED_STEPS[@]}"; do printf 'skipped:%s\n' "$step"; done
+  } >"$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$INIT_STATE_FILE" || { rm -f "$tmp"; return 1; }
+}
+
+init_state_load() {
+  local line key value
+  STATE_DOMAIN=""
+  STATE_ACME_EMAIL=""
+  STATE_GRAFANA_USER=""
+  STATE_TRAEFIK_USER=""
+  STATE_DEPLOY_ROOT=""
+  STATE_SSH_PORT=""
+  STATE_SWARM_ADDR=""
+  STATE_REBOOT_RECOMMENDED=0
+  INIT_DONE_STEPS=()
+  INIT_SKIPPED_STEPS=()
+  [[ -f "$INIT_STATE_FILE" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    case "$line" in
+      done:*) INIT_DONE_STEPS+=("${line#done:}") ;;
+      skipped:*) INIT_SKIPPED_STEPS+=("${line#skipped:}") ;;
+      *=*)
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "$key" in
+          domain) STATE_DOMAIN="$value" ;;
+          acme_email) STATE_ACME_EMAIL="$value" ;;
+          grafana_admin_user) STATE_GRAFANA_USER="$value" ;;
+          traefik_admin_user) STATE_TRAEFIK_USER="$value" ;;
+          deploy_root) STATE_DEPLOY_ROOT="$value" ;;
+          ssh_port) STATE_SSH_PORT="$value" ;;
+          swarm_addr) STATE_SWARM_ADDR="$value" ;;
+          reboot_recommended) STATE_REBOOT_RECOMMENDED="$value" ;;
+        esac
+        ;;
+    esac
+  done <"$INIT_STATE_FILE"
+  if [[ "$STATE_REBOOT_RECOMMENDED" == "1" ]]; then
+    INIT_REBOOT_RECOMMENDED=1
+  fi
+}
+
+init_mark_done() {
+  local step="$1"
+  if ! init_state_has_done "$step"; then
+    INIT_DONE_STEPS+=("$step")
+  fi
+  init_state_rewrite
+}
+
+init_mark_skipped() {
+  local step="$1"
+  if ! init_state_has_skipped "$step"; then
+    INIT_SKIPPED_STEPS+=("$step")
+  fi
+  init_state_rewrite
+}
+
+init_unmark_done() {
+  local step="$1" current
+  local -a kept=()
+  for current in "${INIT_DONE_STEPS[@]}"; do
+    [[ "$current" == "$step" ]] || kept+=("$current")
+  done
+  INIT_DONE_STEPS=()
+  for current in "${kept[@]}"; do
+    [[ -n "$current" ]] && INIT_DONE_STEPS+=("$current")
+  done
+}
+
+init_acquire_lock() {
+  mkdir -p "$STATE_DIR"
+  if command -v flock >/dev/null 2>&1; then
+    exec {INIT_LOCK_FD}>"$INIT_LOCK_FILE"
+    flock -n "$INIT_LOCK_FD" || die "outra execução do init está em andamento neste host"
+    return 0
+  fi
+  INIT_LOCK_DIR="$STATE_DIR/init.lock.d"
+  if ! mkdir "$INIT_LOCK_DIR" 2>/dev/null; then
+    die "outra execução do init está em andamento neste host (lock $INIT_LOCK_DIR)"
+  fi
+  trap 'rmdir "$INIT_LOCK_DIR" 2>/dev/null || true' EXIT
+}
+
+init_prompt() {
+  local prompt="$1" default="${2:-}" answer=""
+  if [[ -n "$default" ]]; then
+    read -r -p "$prompt [$default]: " answer || answer=""
+    answer="${answer:-$default}"
+  else
+    read -r -p "$prompt: " answer || answer=""
+  fi
+  printf '%s' "$answer"
+}
+
+init_prompt_secret() {
+  local prompt="$1" answer=""
+  read -r -s -p "$prompt: " answer || answer=""
+  printf '\n' >&2
+  printf '%s' "$answer"
+}
+
+init_confirm() {
+  local prompt="$1" answer=""
+  if [[ "$INIT_YES" == "1" ]]; then
+    info "confirmação automática (--yes): $prompt"
+    return 0
+  fi
+  if [[ "$INIT_NON_INTERACTIVE" == "1" ]]; then
+    warn "confirmação explícita necessária (modo não interativo sem --yes): $prompt"
+    return 1
+  fi
+  read -r -p "$prompt [s/N]: " answer || answer=""
+  case "$answer" in
+    s | S | sim | SIM | y | Y | yes | YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_domain() {
+  local value="$1"
+  [[ "$value" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]] \
+    || die "domínio inválido: '$value' (use um FQDN, ex.: example.com)"
+}
+
+validate_email() {
+  local value="$1"
+  [[ "$value" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] \
+    || die "e-mail ACME inválido: '$value'"
+}
+
+validate_admin_user() {
+  local name="$1" value="$2"
+  [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] \
+    || die "$name inválido: '$value' (use letras, números, ponto, hífen ou sublinhado)"
+}
+
+validate_port() {
+  local name="$1" value="$2"
+  if [[ ! "$value" =~ ^[0-9]+$ ]] || ! (( 10#$value >= 1 && 10#$value <= 65535 )); then
+    die "$name inválido: '$value' (use 1-65535)"
+  fi
+}
+
+validate_ipv4() {
+  local name="$1" addr="$2" octet
+  [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+    || die "$name inválido: '$addr' (use IPv4, ex.: 10.0.0.10)"
+  local -a octets=()
+  IFS=. read -r -a octets <<<"$addr"
+  for octet in "${octets[@]}"; do
+    (( 10#$octet >= 0 && 10#$octet <= 255 )) \
+      || die "$name inválido: '$addr' (octeto fora de 0-255)"
+  done
+}
+
+is_cgnat_ip() {
+  [[ "$1" =~ ^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\. ]]
+}
+
+init_preflight() {
+  [[ "$(id -u)" == "0" ]] || die "execute como root: sudo ./scripts/ops-deploy init"
+  [[ -r "$INIT_OS_RELEASE" ]] || die "não foi possível ler $INIT_OS_RELEASE"
+  local os_id="" version_id="" line key value
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      ID=* | VERSION_ID=*)
+        key="${line%%=*}"
+        value="${line#*=}"
+        value="${value%\"}"
+        value="${value#\"}"
+        if [[ "$key" == "ID" ]]; then os_id="$value"; else version_id="$value"; fi
+        ;;
+    esac
+  done <"$INIT_OS_RELEASE"
+  [[ "$os_id" == "ubuntu" && "$version_id" == "24.04" ]] \
+    || die "sistema operacional não suportado: requer Ubuntu 24.04 (encontrado ${os_id:-?} ${version_id:-?})"
+
+  local mem_kb
+  mem_kb="$(awk '/^MemTotal:/ {print $2}' "$INIT_MEMINFO" 2>/dev/null || true)"
+  [[ "$mem_kb" =~ ^[0-9]+$ ]] || die "não foi possível ler a memória em $INIT_MEMINFO"
+  (( mem_kb >= INIT_MIN_MEM_KB )) \
+    || die "memória insuficiente: ${mem_kb} kB (mínimo ${INIT_MIN_MEM_KB} kB)"
+
+  local disk_kb
+  disk_kb="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')"
+  [[ "$disk_kb" =~ ^[0-9]+$ ]] || die "não foi possível verificar o disco livre em /"
+  (( disk_kb >= INIT_MIN_DISK_KB )) \
+    || die "disco livre insuficiente em /: ${disk_kb} kB (mínimo ${INIT_MIN_DISK_KB} kB)"
+
+  local cmd
+  for cmd in bash curl openssl getent ip ss df awk sed grep cut sort tr chmod mkdir mktemp date id; do
+    command -v "$cmd" >/dev/null 2>&1 || die "comando obrigatório não encontrado: $cmd"
+  done
+
+  local listeners port
+  listeners="$(ss -H -ltn 2>/dev/null || true)"
+  for port in 80 443; do
+    if grep -Eq "[:.]${port}[[:space:]]" <<<"$listeners"; then
+      die "porta $port já está em uso; libere-a antes de executar o init"
+    fi
+  done
+}
+
+init_merge_state() {
+  if [[ -n "$STATE_DOMAIN" ]]; then
+    if [[ -n "$INIT_DOMAIN" ]]; then
+      if [[ "$INIT_DOMAIN" != "$STATE_DOMAIN" ]]; then
+        warn "domínio '$INIT_DOMAIN' difere do estado '${STATE_DOMAIN}'; configuração será re-renderizada"
+        init_unmark_done write-env
+        init_unmark_done bootstrap-platform
+      fi
+    else
+      INIT_DOMAIN="$STATE_DOMAIN"
+    fi
+  fi
+  if [[ -n "$STATE_ACME_EMAIL" ]]; then
+    if [[ -n "$INIT_ACME_EMAIL" ]]; then
+      if [[ "$INIT_ACME_EMAIL" != "$STATE_ACME_EMAIL" ]]; then
+        warn "e-mail ACME difere do estado; configuração será re-renderizada"
+        init_unmark_done write-env
+        init_unmark_done bootstrap-platform
+      fi
+    else
+      INIT_ACME_EMAIL="$STATE_ACME_EMAIL"
+    fi
+  fi
+  if [[ -z "$INIT_GRAFANA_USER" && -n "$STATE_GRAFANA_USER" ]]; then
+    INIT_GRAFANA_USER="$STATE_GRAFANA_USER"
+  fi
+  if [[ -z "$INIT_TRAEFIK_USER" && -n "$STATE_TRAEFIK_USER" ]]; then
+    INIT_TRAEFIK_USER="$STATE_TRAEFIK_USER"
+  fi
+  if [[ -n "$STATE_DEPLOY_ROOT" ]]; then
+    if [[ "$INIT_DEPLOY_ROOT_PROVIDED" == "1" ]]; then
+      if [[ "$INIT_DEPLOY_ROOT" != "$STATE_DEPLOY_ROOT" ]]; then
+        warn "diretório de instalação difere do estado; configuração será re-renderizada"
+        init_unmark_done write-env
+        init_unmark_done bootstrap-platform
+      fi
+    else
+      INIT_DEPLOY_ROOT="$STATE_DEPLOY_ROOT"
+    fi
+  fi
+  if [[ -z "$INIT_DEPLOY_ROOT" ]]; then
+    INIT_DEPLOY_ROOT="/opt/deploy-platform"
+  fi
+  if [[ "$INIT_SSH_PORT_PROVIDED" != "1" && -n "$STATE_SSH_PORT" ]]; then
+    INIT_SSH_PORT="$STATE_SSH_PORT"
+  fi
+  if [[ -z "$INIT_SSH_PORT" ]]; then
+    INIT_SSH_PORT="22"
+  fi
+  if [[ -z "$INIT_SWARM_ADDR" && -n "$STATE_SWARM_ADDR" ]]; then
+    INIT_SWARM_ADDR="$STATE_SWARM_ADDR"
+  fi
+}
+
+init_collect_inputs() {
+  if [[ "$INIT_NON_INTERACTIVE" != "1" ]]; then
+    [[ -n "$INIT_DOMAIN" ]] || INIT_DOMAIN="$(init_prompt "Domínio base (ex.: example.com)")"
+    [[ -n "$INIT_ACME_EMAIL" ]] || INIT_ACME_EMAIL="$(init_prompt "E-mail para ACME")"
+    [[ -n "$INIT_GRAFANA_USER" ]] || INIT_GRAFANA_USER="$(init_prompt "Usuário admin do Grafana" "admin")"
+    [[ -n "$INIT_TRAEFIK_USER" ]] || INIT_TRAEFIK_USER="$(init_prompt "Usuário admin do Traefik" "admin")"
+    if [[ "$INIT_SSH_PORT_PROVIDED" != "1" ]]; then
+      INIT_SSH_PORT="$(init_prompt "Porta SSH" "${INIT_SSH_PORT:-22}")"
+    fi
+  fi
+  [[ -n "$INIT_DOMAIN" ]] || init_usage_error "init não interativo exige --domain (ou OPS_DEPLOY_INIT_DOMAIN)"
+  [[ -n "$INIT_ACME_EMAIL" ]] || init_usage_error "init não interativo exige --acme-email (ou OPS_DEPLOY_INIT_ACME_EMAIL)"
+  [[ -n "$INIT_GRAFANA_USER" ]] || init_usage_error "init não interativo exige --grafana-admin-user (ou OPS_DEPLOY_INIT_GRAFANA_ADMIN_USER)"
+  [[ -n "$INIT_TRAEFIK_USER" ]] || init_usage_error "init não interativo exige --traefik-admin-user (ou OPS_DEPLOY_INIT_TRAEFIK_ADMIN_USER)"
+  validate_domain "$INIT_DOMAIN"
+  validate_email "$INIT_ACME_EMAIL"
+  validate_admin_user grafana-admin-user "$INIT_GRAFANA_USER"
+  validate_admin_user traefik-admin-user "$INIT_TRAEFIK_USER"
+  validate_port ssh-port "$INIT_SSH_PORT"
+  if [[ -n "$INIT_RUNNER_URL" && ! "$INIT_RUNNER_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+    die "runner-url inválido: '$INIT_RUNNER_URL'"
+  fi
+  if [[ -n "$INIT_SWARM_CIDR" && ! "$INIT_SWARM_CIDR" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; then
+    die "SWARM_CIDR inválido: '$INIT_SWARM_CIDR' (use CIDR, ex.: 10.0.0.0/24)"
+  fi
+}
+
+init_resolve_swarm_addr() {
+  local addr
+  if [[ -n "$INIT_SWARM_ADDR" ]]; then
+    validate_ipv4 swarm-addr "$INIT_SWARM_ADDR"
+    return 0
+  fi
+  addr="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}' || true)"
+  if [[ -z "$addr" ]]; then
+    addr="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+  fi
+  [[ -n "$addr" ]] || die "não foi possível detectar o endereço do Swarm; informe --swarm-addr"
+  validate_ipv4 swarm-addr "$addr"
+  INIT_SWARM_ADDR="$addr"
+}
+
+init_network_check() {
+  local name ip local_ips found4 found6 headers alert
+  local need_confirm=0
+  local cgnat=0
+  local cloudflare=0
+  INIT_NETWORK_ALERTS=()
+  INIT_PUBLIC_IP="$(curl -fsS --max-time "$INIT_HTTP_TIMEOUT" https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -z "$INIT_PUBLIC_IP" ]]; then
+    INIT_PUBLIC_IP="$(curl -fsS --max-time "$INIT_HTTP_TIMEOUT" https://ifconfig.me/ip 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
+  if [[ -z "$INIT_PUBLIC_IP" ]]; then
+    warn "não foi possível determinar o IP público do host"
+    INIT_NETWORK_ALERTS+=("IP público indisponível (não foi possível consultar api.ipify.org/ifconfig.me)")
+    need_confirm=1
+  else
+    info "IP público detectado: $INIT_PUBLIC_IP"
+  fi
+
+  local_ips="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 || true)"
+  if [[ -n "$INIT_PUBLIC_IP" ]] && is_cgnat_ip "$INIT_PUBLIC_IP"; then
+    cgnat=1
+  fi
+  while IFS= read -r ip; do
+    [[ -n "$ip" ]] || continue
+    if is_cgnat_ip "$ip"; then cgnat=1; fi
+  done <<<"$local_ips"
+  if [[ "$cgnat" == "1" ]]; then
+    warn "CGNAT detectado (faixa 100.64.0.0/10); o desafio ACME HTTP-01 pode falhar"
+    INIT_NETWORK_ALERTS+=("CGNAT detectado (faixa 100.64.0.0/10): risco ao desafio ACME HTTP-01")
+    need_confirm=1
+  elif [[ -n "$INIT_PUBLIC_IP" && -n "$local_ips" ]] && ! grep -Fxq "$INIT_PUBLIC_IP" <<<"$local_ips"; then
+    warn "IP público $INIT_PUBLIC_IP difere dos IPs de interface; possível NAT (risco ao ACME HTTP-01)"
+    INIT_NETWORK_ALERTS+=("NAT detectado: IP público $INIT_PUBLIC_IP difere das interfaces do host; risco ao desafio ACME HTTP-01")
+    need_confirm=1
+  fi
+
+  headers="$(curl -sSI --max-time "$INIT_HTTP_TIMEOUT" "http://traefik.$INIT_DOMAIN" 2>/dev/null || true)"
+  if grep -qi '^server:[[:space:]]*cloudflare' <<<"$headers"; then
+    cloudflare=1
+    warn "proxy Cloudflare detectado para traefik.$INIT_DOMAIN; o desafio ACME HTTP-01 pode ser bloqueado"
+    INIT_NETWORK_ALERTS+=("Proxy Cloudflare detectado: risco ao desafio ACME HTTP-01 (pause o proxy ou use DNS-01)")
+    need_confirm=1
+  fi
+
+  for name in "traefik.$INIT_DOMAIN" "monitor.$INIT_DOMAIN" "grafana.$INIT_DOMAIN"; do
+    found4="$(getent ahostsv4 "$name" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+    found6="$(getent ahostsv6 "$name" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+    if [[ -z "${found4// /}" && -z "${found6// /}" ]] && command -v dig >/dev/null 2>&1; then
+      found4="$(dig +time=2 +tries=1 +short A "$name" 2>/dev/null | grep -E '^[0-9.]+$' | tr '\n' ' ' || true)"
+      found6="$(dig +time=2 +tries=1 +short AAAA "$name" 2>/dev/null | grep -E '^[0-9a-fA-F:]+$' | tr '\n' ' ' || true)"
+    fi
+    found4="${found4% }"
+    found6="${found6% }"
+    if [[ -z "$found4" && -z "$found6" ]]; then
+      warn "DNS não resolve $name"
+      INIT_NETWORK_ALERTS+=("DNS sem resposta para $name")
+      need_confirm=1
+    elif [[ -n "$INIT_PUBLIC_IP" ]] && [[ " $found4 $found6 " != *" $INIT_PUBLIC_IP "* ]]; then
+      if [[ "$cloudflare" == "1" ]]; then
+        INIT_NETWORK_ALERTS+=("DNS divergente para $name: esperado $INIT_PUBLIC_IP, encontrado ${found4:-$found6} (proxy Cloudflare)")
+      else
+        warn "DNS divergente para $name: esperado $INIT_PUBLIC_IP, encontrado ${found4:-$found6}"
+        INIT_NETWORK_ALERTS+=("DNS divergente para $name: esperado $INIT_PUBLIC_IP, encontrado ${found4:-$found6}")
+        need_confirm=1
+      fi
+    fi
+  done
+
+  if [[ -n "$INIT_PORT80_PROBE_URL" ]]; then
+    if curl -fsS --max-time "$INIT_HTTP_TIMEOUT" "$INIT_PORT80_PROBE_URL" >/dev/null 2>&1; then
+      INIT_PROBE_RESULT="aprovada"
+      info "sonda externa da porta 80 aprovada"
+    else
+      INIT_PROBE_RESULT="reprovada"
+      warn "sonda externa da porta 80 reprovada; a emissão do certificado ACME pode falhar"
+      INIT_NETWORK_ALERTS+=("Sonda externa da porta 80 reprovada: risco de falha na emissão do certificado")
+      need_confirm=1
+    fi
+  else
+    INIT_PROBE_RESULT="não configurada"
+    warn "sonda externa da porta 80 não configurada; não é possível confirmar o acesso externo"
+    INIT_NETWORK_ALERTS+=("Sonda externa da porta 80 não configurada: risco de falha na emissão do certificado")
+    need_confirm=1
+  fi
+
+  if [[ "$need_confirm" == "1" ]]; then
+    if ! init_confirm "Há avisos de rede (DNS/CGNAT/proxy/sonda porta 80); continuar mesmo assim"; then
+      if [[ ${#INIT_NETWORK_ALERTS[@]} -gt 0 ]]; then
+        for alert in "${INIT_NETWORK_ALERTS[@]}"; do err "alerta de rede: $alert"; done
+      fi
+      die "validação de rede exige confirmação explícita; corrija os apontamentos ou use --yes"
+    fi
+  fi
+}
+
+init_print_summary() {
+  local alert step
+  printf '\nResumo da instalação guiada:\n' >&2
+  printf '  Domínio: %s\n' "$INIT_DOMAIN" >&2
+  printf '  E-mail ACME: %s\n' "$INIT_ACME_EMAIL" >&2
+  printf '  Usuário admin Grafana: %s\n' "$INIT_GRAFANA_USER" >&2
+  printf '  Usuário admin Traefik: %s\n' "$INIT_TRAEFIK_USER" >&2
+  printf '  Porta SSH: %s\n' "$INIT_SSH_PORT" >&2
+  printf '  Endereço do Swarm: %s\n' "$INIT_SWARM_ADDR" >&2
+  printf '  Diretório de instalação: %s\n' "$INIT_DEPLOY_ROOT" >&2
+  printf '  IP público: %s\n' "${INIT_PUBLIC_IP:-indisponível}" >&2
+  printf '  Sonda externa da porta 80: %s\n' "${INIT_PROBE_RESULT:-não executada}" >&2
+  if [[ ${#INIT_NETWORK_ALERTS[@]} -gt 0 ]]; then
+    printf '  Alertas de rede:\n' >&2
+    for alert in "${INIT_NETWORK_ALERTS[@]}"; do printf '    - %s\n' "$alert" >&2; done
+  else
+    printf '  Alertas de rede: nenhum\n' >&2
+  fi
+  printf '  Etapas previstas:' >&2
+  for step in "${INIT_STEPS[@]}"; do printf ' %s' "$step" >&2; done
+  printf '\n' >&2
+  printf '  Aviso: harden-ssh altera o sshd e pode causar lockout; mantenha a sessão atual aberta e teste o login por chave em outra janela.\n' >&2
+  printf '  O host não será reiniciado automaticamente; reboot é recomendado após o hardening.\n' >&2
+}
+
+init_write_env_file() {
+  local env_file="$INIT_DEPLOY_ROOT/.env" tmp key line
+  local -a extra=()
+  mkdir -p "$INIT_DEPLOY_ROOT" || return 1
+  if [[ -f "$env_file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+      key="${BASH_REMATCH[1]}"
+      case "$key" in
+        DOMAIN | ACME_EMAIL | DEPLOY_ROOT | GRAFANA_ADMIN_USER | TRAEFIK_ADMIN_USER | GRAFANA_ADMIN_PASSWORD | TRAEFIK_ADMIN_PASSWORD) continue ;;
+        *) extra+=("$line") ;;
+      esac
+    done <"$env_file"
+  fi
+  tmp="$(mktemp "$INIT_DEPLOY_ROOT/.env.XXXXXX")" || return 1
+  chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  {
+    printf 'DOMAIN=%s\n' "$INIT_DOMAIN"
+    printf 'ACME_EMAIL=%s\n' "$INIT_ACME_EMAIL"
+    printf 'DEPLOY_ROOT=%s\n' "$INIT_DEPLOY_ROOT"
+    printf 'GRAFANA_ADMIN_USER=%s\n' "$INIT_GRAFANA_USER"
+    printf 'TRAEFIK_ADMIN_USER=%s\n' "$INIT_TRAEFIK_USER"
+    if [[ ${#extra[@]} -gt 0 ]]; then
+      for line in "${extra[@]}"; do printf '%s\n' "$line"; done
+    fi
+  } >"$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$env_file" || { rm -f "$tmp"; return 1; }
+  chmod 600 "$env_file" || return 1
+  info "arquivo .env gravado em $env_file (modo 600, sem segredos)"
+}
+
+init_show_credential() {
+  local label="$1" user="$2" password="$3"
+  printf '\n===== GUARDE AGORA: credencial gerada exibida uma única vez =====\n' >&2
+  printf '%s: usuário=%s senha=%s\n' "$label" "$user" "$password" >&2
+  printf 'Docker Secrets são imutáveis e não podem ser lidos depois; guarde em local seguro.\n' >&2
+  printf '==================================================================\n\n' >&2
+}
+
+init_step_harden_system() {
+  "$ROOT/scripts/server/harden-system.sh" || return 1
+  INIT_REBOOT_RECOMMENDED=1
+  init_mark_done harden-system
+}
+
+init_step_harden_ssh() {
+  warn "hardening de SSH: exige chave pública e pode causar lockout. Mantenha a sessão atual aberta e teste o login por chave em outra janela."
+  if ! init_confirm "Aplicar hardening de SSH agora"; then
+    warn "etapa harden-ssh pulada por recusa do operador"
+    init_mark_skipped harden-ssh
+    return 0
+  fi
+  "$ROOT/scripts/server/harden-ssh.sh" || return 1
+  init_mark_done harden-ssh
+}
+
+init_step_firewall() {
+  SSH_PORT="$INIT_SSH_PORT" SWARM_CIDR="${INIT_SWARM_CIDR:-}" "$ROOT/scripts/server/firewall.sh" || return 1
+  init_mark_done firewall
+}
+
+init_step_install_docker() {
+  "$ROOT/scripts/server/install-docker.sh" || return 1
+  init_mark_done install-docker
+}
+
+init_step_init_swarm() {
+  "$ROOT/scripts/server/init-swarm.sh" "$INIT_SWARM_ADDR" || return 1
+  init_mark_done init-swarm
+}
+
+init_step_install_package() {
+  INSTALL_DIR="$INIT_DEPLOY_ROOT" STATE_DIR="$STATE_DIR" "$ROOT/scripts/install.sh" || return 1
+  init_mark_done install-package
+}
+
+init_step_write_env() {
+  init_write_env_file || return 1
+  init_mark_done write-env
+}
+
+init_step_create_secrets() {
+  local password hash
+  require_cmd docker
+  require_cmd openssl
+  if docker secret inspect traefik_dashboard_users >/dev/null 2>&1; then
+    info "segredo traefik_dashboard_users já existe; mantendo o existente"
+  else
+    password="$(openssl rand -base64 24 | tr -d '\r\n')"
+    [[ -n "$password" ]] || { warn "falha ao gerar senha do Traefik"; return 1; }
+    hash="$(printf '%s' "$password" | openssl passwd -apr1 -stdin)"
+    [[ -n "$hash" ]] || { warn "falha ao gerar hash do dashboard do Traefik"; unset password; return 1; }
+    if ! printf '%s:%s' "$INIT_TRAEFIK_USER" "$hash" | docker secret create traefik_dashboard_users - >/dev/null; then
+      warn "falha ao criar o segredo traefik_dashboard_users"
+      unset password hash
+      return 1
+    fi
+    init_show_credential "Traefik dashboard" "$INIT_TRAEFIK_USER" "$password"
+    unset password hash
+  fi
+  if docker secret inspect grafana_admin_password >/dev/null 2>&1; then
+    info "segredo grafana_admin_password já existe; mantendo o existente"
+  else
+    password="$(openssl rand -base64 24 | tr -d '\r\n')"
+    [[ -n "$password" ]] || { warn "falha ao gerar senha do Grafana"; return 1; }
+    if ! printf '%s' "$password" | docker secret create grafana_admin_password - >/dev/null; then
+      warn "falha ao criar o segredo grafana_admin_password"
+      unset password
+      return 1
+    fi
+    init_show_credential "Grafana admin" "$INIT_GRAFANA_USER" "$password"
+    unset password
+  fi
+  init_mark_done create-secrets
+}
+
+init_step_bootstrap_platform() {
+  DEPLOY_ROOT="$INIT_DEPLOY_ROOT" "$ROOT/scripts/bootstrap-platform.sh" || return 1
+  init_mark_done bootstrap-platform
+}
+
+init_step_install_runner() {
+  if [[ "$INIT_NON_INTERACTIVE" != "1" ]]; then
+    if ! init_confirm "Instalar o runner self-hosted agora"; then
+      info "etapa install-runner pulada por recusa do operador"
+      init_mark_skipped install-runner
+      return 0
+    fi
+    if [[ -z "$INIT_RUNNER_URL" ]]; then
+      INIT_RUNNER_URL="$(init_prompt "URL do runner (ex.: https://github.com/sua-org)")"
+    fi
+    if [[ -z "$INIT_RUNNER_TOKEN" ]]; then
+      INIT_RUNNER_TOKEN="$(init_prompt_secret "Token de registro do runner (não será exibido)")"
+    fi
+  fi
+  if [[ -z "$INIT_RUNNER_URL" || -z "$INIT_RUNNER_TOKEN" ]]; then
+    info "etapa install-runner pulada: URL/token do runner não informados"
+    unset INIT_RUNNER_TOKEN RUNNER_TOKEN OPS_DEPLOY_INIT_RUNNER_TOKEN
+    init_mark_skipped install-runner
+    return 0
+  fi
+  if [[ ! "$INIT_RUNNER_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+    warn "runner-url inválido: '$INIT_RUNNER_URL'"
+    unset INIT_RUNNER_TOKEN RUNNER_TOKEN OPS_DEPLOY_INIT_RUNNER_TOKEN
+    return 1
+  fi
+  info "instalando runner self-hosted (token não será exibido)"
+  if ! RUNNER_URL="$INIT_RUNNER_URL" RUNNER_TOKEN="$INIT_RUNNER_TOKEN" "$ROOT/scripts/server/install-runner.sh"; then
+    unset INIT_RUNNER_TOKEN RUNNER_TOKEN OPS_DEPLOY_INIT_RUNNER_TOKEN
+    return 1
+  fi
+  unset INIT_RUNNER_TOKEN RUNNER_TOKEN OPS_DEPLOY_INIT_RUNNER_TOKEN
+  init_mark_done install-runner
+}
+
+init_run_steps() {
+  local step fn
+  for step in "${INIT_STEPS[@]}"; do
+    if init_state_has_done "$step"; then
+      info "etapa $step já concluída; pulando"
+      continue
+    fi
+    if init_state_has_skipped "$step"; then
+      info "etapa $step marcada como pulada; pulando"
+      continue
+    fi
+    info "executando etapa: $step"
+    fn="init_step_${step//-/_}"
+    if ! "$fn"; then
+      err "etapa '$step' falhou; corrija o problema e execute novamente para retomar desta etapa"
+      return 1
+    fi
+  done
+}
+
+init_verify_existing_state() {
+  local secret
+  if [[ -f "$INIT_DEPLOY_ROOT/.env" ]]; then
+    info "estado atual: .env presente em $INIT_DEPLOY_ROOT/.env"
+  else
+    warn "estado atual: .env ausente em $INIT_DEPLOY_ROOT/.env"
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    for secret in traefik_dashboard_users grafana_admin_password; do
+      if docker secret inspect "$secret" >/dev/null 2>&1; then
+        info "estado atual: segredo $secret presente"
+      else
+        warn "estado atual: segredo $secret ausente"
+      fi
+    done
+  fi
+}
+
+init_handover() {
+  local alert
+  printf '\n================ RESUMO FINAL DA INSTALAÇÃO ================\n'
+  printf 'Domínio: %s\n' "$INIT_DOMAIN"
+  printf 'URLs:\n'
+  printf '  Traefik dashboard: https://traefik.%s\n' "$INIT_DOMAIN"
+  printf '  Monitoramento:     https://monitor.%s\n' "$INIT_DOMAIN"
+  printf '  Grafana:           https://grafana.%s\n' "$INIT_DOMAIN"
+  printf 'Usuários administrativos:\n'
+  printf '  Grafana: %s\n' "$INIT_GRAFANA_USER"
+  printf '  Traefik: %s\n' "$INIT_TRAEFIK_USER"
+  printf '  (as senhas foram exibidas uma única vez na criação dos segredos e não são repetidas aqui)\n'
+  printf 'Rede:\n'
+  printf '  IP público: %s\n' "${INIT_PUBLIC_IP:-indisponível}"
+  printf '  Sonda externa da porta 80: %s\n' "${INIT_PROBE_RESULT:-não executada}"
+  if [[ ${#INIT_NETWORK_ALERTS[@]} -gt 0 ]]; then
+    printf '  Alertas:\n'
+    for alert in "${INIT_NETWORK_ALERTS[@]}"; do printf '    - %s\n' "$alert"; done
+  else
+    printf '  Alertas: nenhum\n'
+  fi
+  printf 'Verificações pós-instalação:\n'
+  printf '  docker stack services platform      # serviços da plataforma em 1/1\n'
+  printf '  curl -sI https://traefik.%s\n' "$INIT_DOMAIN"
+  printf '  Acesse o Grafana e confirme login e logs (Loki); acesse o dashboard do Traefik\n'
+  printf 'Próximo passo (publicar a primeira aplicação):\n'
+  printf '  sudo -u deployer ops-deploy bootstrap demo-app 1.0.0 --digest sha256:<hash>\n'
+  if [[ "$INIT_REBOOT_RECOMMENDED" == "1" ]]; then
+    printf 'Recomendado reiniciar o host (sudo reboot) antes do go-live para validar sysctls e auditd.\n'
+  fi
+  if ! init_state_has_done install-runner; then
+    printf 'Runner self-hosted não instalado. Para instalar depois:\n'
+    printf '  RUNNER_URL=https://github.com/<org> RUNNER_TOKEN=<token> sudo -E ./scripts/server/install-runner.sh\n'
+  fi
+  printf 'Estado retomável: %s\n' "$INIT_STATE_FILE"
+  printf '============================================================\n'
+}
+
+cmd_init() {
+  INIT_NON_INTERACTIVE=0
+  INIT_YES=0
+  INIT_DOMAIN="${OPS_DEPLOY_INIT_DOMAIN:-}"
+  INIT_ACME_EMAIL="${OPS_DEPLOY_INIT_ACME_EMAIL:-}"
+  INIT_GRAFANA_USER="${OPS_DEPLOY_INIT_GRAFANA_ADMIN_USER:-}"
+  INIT_TRAEFIK_USER="${OPS_DEPLOY_INIT_TRAEFIK_ADMIN_USER:-}"
+  INIT_SWARM_ADDR="${OPS_DEPLOY_INIT_SWARM_ADDR:-}"
+  INIT_SWARM_CIDR="${OPS_DEPLOY_INIT_SWARM_CIDR:-}"
+  INIT_SSH_PORT="${OPS_DEPLOY_INIT_SSH_PORT:-${SSH_PORT:-}}"
+  if [[ -n "$INIT_SSH_PORT" ]]; then INIT_SSH_PORT_PROVIDED=1; else INIT_SSH_PORT_PROVIDED=0; fi
+  INIT_DEPLOY_ROOT="${OPS_DEPLOY_INIT_DEPLOY_ROOT:-${INSTALL_DIR:-}}"
+  if [[ -n "$INIT_DEPLOY_ROOT" ]]; then INIT_DEPLOY_ROOT_PROVIDED=1; else INIT_DEPLOY_ROOT_PROVIDED=0; fi
+  INIT_RUNNER_URL="${OPS_DEPLOY_INIT_RUNNER_URL:-}"
+  INIT_RUNNER_TOKEN="${OPS_DEPLOY_INIT_RUNNER_TOKEN:-${RUNNER_TOKEN:-}}"
+  INIT_PORT80_PROBE_URL="${OPS_DEPLOY_INIT_PORT80_PROBE_URL:-}"
+  INIT_PUBLIC_IP=""
+  INIT_PROBE_RESULT=""
+  INIT_REBOOT_RECOMMENDED=0
+  INIT_NETWORK_ALERTS=()
+  INIT_DONE_STEPS=()
+  INIT_SKIPPED_STEPS=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --domain)
+        [[ $# -ge 2 && -n "$2" ]] || usage_error "faltou valor para --domain"
+        INIT_DOMAIN="$2"; shift 2 ;;
+      --acme-email)
+        [[ $# -ge 2 && -n "$2" ]] || usage_error "faltou valor para --acme-email"
+        INIT_ACME_EMAIL="$2"; shift 2 ;;
+      --grafana-admin-user)
+        [[ $# -ge 2 && -n "$2" ]] || usage_error "faltou valor para --grafana-admin-user"
+        INIT_GRAFANA_USER="$2"; shift 2 ;;
+      --traefik-admin-user)
+        [[ $# -ge 2 && -n "$2" ]] || usage_error "faltou valor para --traefik-admin-user"
+        INIT_TRAEFIK_USER="$2"; shift 2 ;;
+      --swarm-addr)
+        [[ $# -ge 2 && -n "$2" ]] || usage_error "faltou valor para --swarm-addr"
+        INIT_SWARM_ADDR="$2"; shift 2 ;;
+      --ssh-port)
+        [[ $# -ge 2 && -n "$2" ]] || usage_error "faltou valor para --ssh-port"
+        INIT_SSH_PORT="$2"; INIT_SSH_PORT_PROVIDED=1; shift 2 ;;
+      --runner-url)
+        [[ $# -ge 2 && -n "$2" ]] || usage_error "faltou valor para --runner-url"
+        INIT_RUNNER_URL="$2"; shift 2 ;;
+      --non-interactive) INIT_NON_INTERACTIVE=1; shift ;;
+      --yes) INIT_YES=1; shift ;;
+      --help | -h) init_usage; return 0 ;;
+      *) usage_error "argumento inválido para init: $1" ;;
+    esac
+  done
+
+  init_preflight
+  init_acquire_lock
+  init_state_load
+  init_merge_state
+  init_collect_inputs
+  init_resolve_swarm_addr
+  init_network_check
+  init_print_summary
+  if ! init_confirm "Prosseguir com a instalação"; then
+    die "instalação cancelada pelo operador"
+  fi
+  init_state_rewrite
+  info "iniciando instalação guiada; estado em $INIT_STATE_FILE"
+  init_run_steps || exit 1
+  init_verify_existing_state
+  init_handover
+}
+
 main() {
   local command="${1:-help}"
   case "$command" in
@@ -1426,6 +2265,7 @@ main() {
     recover) shift; cmd_recover "$@" ;;
     doctor) shift; cmd_doctor "$@" ;;
     reconcile) shift; cmd_reconcile "$@" ;;
+    init) shift; cmd_init "$@" ;;
     help | --help | -h) usage ;;
     version | --version) printf 'ops-deploy %s\n' "$CLI_VERSION" ;;
     *) err "comando desconhecido: $command"; usage; exit 2 ;;

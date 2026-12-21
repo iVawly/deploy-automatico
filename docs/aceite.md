@@ -16,6 +16,7 @@ Procedimento de execução: [`runbooks/homologacao.md`](../runbooks/homologacao.
 ## Evidências complementares
 
 - [ ] `make check` verde no repositório de infraestrutura.
+- [ ] `sudo ./scripts/ops-deploy init` validado em host Ubuntu 24.04 limpo (handover, estado retomável e stack `platform` em `1/1`); o caminho manual permanece documentado como alternativa em [`runbooks/homologacao.md`](../runbooks/homologacao.md).
 - [ ] Testes do demo-app verdes e imagem `healthy` localmente.
 - [ ] Gitleaks, Trivy, CodeQL e Scorecard sem achados críticos (ou exceção registrada).
 - [ ] Branch protection e environment `production` habilitados.

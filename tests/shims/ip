@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -u
+
+args=" $* "
+if [[ "$args" == *" route get "* ]]; then
+  [[ "${SHIM_IP_ROUTE_FAIL:-0}" == "1" ]] && exit 1
+  printf '1.1.1.1 via 10.0.0.1 dev eth0 src %s uid 1000\n' "${SHIM_LOCAL_IP:-203.0.113.10}"
+  exit 0
+fi
+if [[ "$args" == *" addr show "* || "$args" == *" addr "* ]]; then
+  if [[ "$args" == *" -6 "* ]]; then
+    if [[ -n "${SHIM_LOCAL_IPV6:-}" ]]; then
+      printf '2: eth0    inet6 %s/64 scope global\n' "$SHIM_LOCAL_IPV6"
+    fi
+    exit 0
+  fi
+  printf '2: eth0    inet %s/24 brd 10.0.0.255 scope global eth0\n' "${SHIM_LOCAL_IP:-203.0.113.10}"
+  exit 0
+fi
+exit 0

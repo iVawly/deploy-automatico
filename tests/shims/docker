@@ -103,22 +103,74 @@ case "$cmd" in
         ;;
     esac
     ;;
-  network|secret)
+  info)
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --format) printf 'active\n'; exit 0 ;;
+        *) shift ;;
+      esac
+    done
+    printf 'docker info\n'
+    exit 0
+    ;;
+  secret)
     sub="${1:-}"
     shift || true
-    [[ "$sub" == "inspect" ]] || exit 1
-    name="${1:-}"
-    [[ -n "$name" ]] || exit 1
-    if [[ "$cmd" == "network" && "${SHIM_DOCKER_MISSING_NETWORK:-}" == "$name" ]]; then
-      exit 1
-    fi
-    if [[ "$cmd" == "secret" ]]; then
-      missing_secrets=()
-      read -r -a missing_secrets <<< "${SHIM_DOCKER_MISSING_SECRETS:-}"
-      for missing in "${missing_secrets[@]}"; do
-        [[ "$name" == "$missing" ]] && exit 1
-      done
-    fi
+    case "$sub" in
+      inspect)
+        name="${1:-}"
+        [[ -n "$name" ]] || exit 1
+        if [[ "${SHIM_DOCKER_INIT_MODE:-0}" == "1" ]]; then
+          [[ -f "$SHIM_STATE/secrets/$name" ]] || exit 1
+          exit 0
+        fi
+        if [[ -n "${SHIM_DOCKER_MISSING_SECRETS:-}" ]]; then
+          read -r -a missing_secrets <<< "${SHIM_DOCKER_MISSING_SECRETS}"
+          for missing in "${missing_secrets[@]}"; do
+            [[ "$name" == "$missing" ]] && exit 1
+          done
+        fi
+        exit 0
+        ;;
+      create)
+        [[ "${SHIM_DOCKER_FAIL_SECRET_CREATE:-0}" == "1" ]] && exit 1
+        name="${1:-}"
+        src="${2:--}"
+        [[ -n "$name" ]] || exit 1
+        mkdir -p "$SHIM_STATE/secrets"
+        if [[ "$src" == "-" ]]; then
+          cat >"$SHIM_STATE/secrets/$name"
+        else
+          cp "$src" "$SHIM_STATE/secrets/$name"
+        fi
+        printf 'shim-secret-%s\n' "$name"
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+  network)
+    sub="${1:-}"
+    shift || true
+    case "$sub" in
+      inspect)
+        name="${1:-}"
+        [[ -n "$name" ]] || exit 1
+        [[ "${SHIM_DOCKER_MISSING_NETWORK:-}" == "$name" ]] && exit 1
+        exit 0
+        ;;
+      create)
+        exit 0
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+  stack)
+    sub="${1:-}"
+    [[ "$sub" == "deploy" ]] || exit 1
     exit 0
     ;;
   *)

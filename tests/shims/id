@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -u
+
+if [[ "${SHIM_NON_ROOT:-0}" == "1" ]]; then
+  case "${1:-}" in
+    -u) printf '1000\n'; exit 0 ;;
+    -un | -nu) printf 'tester\n'; exit 0 ;;
+  esac
+else
+  case "${1:-}" in
+    -u) printf '0\n'; exit 0 ;;
+    -un | -nu) printf 'root\n'; exit 0 ;;
+  esac
+fi
+
+exec /usr/bin/id "$@"

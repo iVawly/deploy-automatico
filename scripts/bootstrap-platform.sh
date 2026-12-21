@@ -7,7 +7,7 @@ SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-[[ $EUID -eq 0 ]] || die "execute como root (sudo $0)"
+[[ "$(id -u)" -eq 0 ]] || die "execute como root (sudo $0)"
 
 REQUESTED_ROOT="${DEPLOY_ROOT:-${INSTALL_DIR:-}}"
 if [[ -n "$REQUESTED_ROOT" ]]; then
